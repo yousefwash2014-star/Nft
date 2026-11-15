@@ -166,13 +166,13 @@ LOCAL_TZ = timezone(timedelta(hours=3))
 PERFORMANCE_PROFILE = "turbo-safe"
 TURBO_MODE = PERFORMANCE_PROFILE in {"turbo", "fast", "speed", "ultra"}
 ULTRA_MODE = PERFORMANCE_PROFILE == "ultra"
-MAX_CONCURRENT_MINTS = 32
+MAX_CONCURRENT_MINTS = 40
 HEARTBEAT_INTERVAL = 30
 RECV_TIMEOUT = 1.0
 FREE_PRICE_THRESHOLD_USD = 0.00015
-SCAN_INTERVAL = 0.35
+SCAN_INTERVAL = 0.20
 # Elysium تعتمد على Sequencer واحد ولا تقدم mempool pending موثوقًا.
-ELYSIUM_SCAN_INTERVAL = 0.20
+ELYSIUM_SCAN_INTERVAL = 0.10
 ELYSIUM_PENDING_MONITOR = False
 # إعادة المحاولة الآمنة: قبل البث فقط، ولا تعمل أبدًا على tx_pending.
 ELYSIUM_AUTO_RETRY_ATTEMPTS = 2
