@@ -453,12 +453,18 @@ def schedule_evaluation(session, slug: str, chain_key: str) -> None:
     task = evaluation_tasks.get(key)
     if task is not None and not task.done():
         return
-    task = asyncio.create_task(evaluate_and_execute_mint(session, slug, chain_key))
+    task = asyncio.create_task(_bounded_evaluation(session, slug, chain_key))
     evaluation_tasks[key] = task
     def _cleanup(_task, k=key):
         if evaluation_tasks.get(k) is _task:
             evaluation_tasks.pop(k, None)
     task.add_done_callback(_cleanup)
+
+
+async def _bounded_evaluation(session, slug: str, chain_key: str) -> None:
+    """Limit concurrent evaluations so event bursts cannot exhaust RPC/API capacity."""
+    async with semaphore:
+        await evaluate_and_execute_mint(session, slug, chain_key)
 mint_history = MintHistory()
 REJECTION_COOLDOWN_SECONDS = 180
 FAILED_COOLDOWN_SECONDS = 1.0
@@ -1356,7 +1362,7 @@ async def evaluate_and_execute_mint(session: aiohttp.ClientSession, slug: str, c
         max_per_wallet = int(max_per_wallet_raw) if max_per_wallet_raw is not None else None
 
         seadrop_address = CHAINS_CONFIG[chain_key]["seadrop_address"]
-        already_bought = successful_mints.get(slug, set())
+        already_bought = successful_mints.get(drop_key(chain_key, slug), set())
         pending_wallets = [
             w for w in WALLETS_DATA
             if w["address"] not in already_bought
@@ -1477,6 +1483,7 @@ async def listen_opensea():
 async def fast_active_scanner():
     async with http_session() as session:
         # لا نبدّل إلى صفحات عامة أثناء البحث: الأولوية دائماً للمينتات النشطة.
+        scan_delay = ELYSIUM_SCAN_INTERVAL if "elysium" in ENABLED_CHAINS else SCAN_INTERVAL
         while True:
             try:
                 url = f"{DROPS_API_BASE}?is_minting=true&limit=50"
@@ -1493,9 +1500,17 @@ async def fast_active_scanner():
                             data = await resp.json()
                             page = data.get("drops") or data.get("results", [])
                         elif resp.status == 429:
-                            retry_after = int(resp.headers.get("Retry-After", "8"))
+                            try:
+                                retry_after = int(resp.headers.get("Retry-After", "8"))
+                            except (TypeError, ValueError):
+                                retry_after = 8
                             _opensea_limiter.on_rate_limited(retry_after)
                             _opensea_key_pool.mark_rate_limited(scan_api_key, retry_after)
+                            # بعد 429 نخفف الماسح مؤقتاً، ثم نعود تدريجياً بعد النجاح.
+                            scan_delay = min(5.0, max(scan_delay * 2.0, float(retry_after)))
+                        else:
+                            base_delay = ELYSIUM_SCAN_INTERVAL if "elysium" in ENABLED_CHAINS else SCAN_INTERVAL
+                            scan_delay = min(base_delay, max(0.10, scan_delay * 0.8))
                 except Exception as e:
                     log.warning(f"[الماسح] {e}")
 
@@ -1510,7 +1525,7 @@ async def fast_active_scanner():
                         schedule_evaluation(session, slug, chain_key)
             except Exception as e:
                 log.error(f"خطأ الماسح: {e}")
-            await asyncio.sleep(ELYSIUM_SCAN_INTERVAL if "elysium" in ENABLED_CHAINS else SCAN_INTERVAL)
+            await asyncio.sleep(scan_delay)
 
 
 # ===================================================================

@@ -36,11 +36,14 @@ def env_float(k, default=0.0):
         return default
 
 
-def split_csv(raw):
+def split_csv(raw, lowercase=False):
+    """Split CSV values while preserving case-sensitive secrets and URLs."""
     out = []
     seen = set()
     for x in (raw or "").split(","):
-        x = x.strip().lower()
+        x = x.strip()
+        if lowercase:
+            x = x.lower()
         if x and x not in seen:
             seen.add(x)
             out.append(x)
@@ -113,7 +116,7 @@ class AsyncRateLimiter:
 
 # الشبكات ثابتة داخل الإصدار؛ روابط RPC والمفاتيح الخاصة فقط من الاستضافة.
 DEFAULT_CHAINS = "ethereum,robinhood,ink,arc,elysium"
-ENABLED_CHAINS_LIST = split_csv(DEFAULT_CHAINS)
+ENABLED_CHAINS_LIST = split_csv(DEFAULT_CHAINS, lowercase=True)
 
 
 _ALL_CHAIN_CONFIG = {
