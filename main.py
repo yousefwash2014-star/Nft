@@ -990,8 +990,8 @@ async def telegram_sender():
 
 def attempt_mode_label(result: dict) -> str:
     mode = result.get("attempt_mode", "")
-    if mode in {"fast", "fast_broadcast"}:
-        return "⚡ المحاولة الخاطفة (بدون فحوص ما قبل الإرسال)"
+    if mode in {"fast", "fast_broadcast", "fast_safe_broadcast"}:
+        return "⚡ المسار الخاطف (بعد فحص X والسعر)"
     if mode == "normal_fallback":
         return "↩️ المسار العادي بعد فشل المسار السريع"
     if mode == "normal_checked":
@@ -1041,6 +1041,7 @@ def build_pending_msg(detail: dict, result: dict, chain_key: str, wallet_name: s
         f"📤 <b>تم بث المعاملة — بانتظار التأكيد</b> ({chain_label})\n\n"
         f"👤 المحفظة: <b>{esc(wallet_name)}</b> (<code>{w_short}</code>)\n"
         f"🎨 المجموعة: <b>{name}</b>\n"
+        f"🧭 المسار: <b>{attempt_mode_label(result)}</b>\n"
         f"🧾 المعاملة: {tx_link}\n"
         f"🔑 <code>{esc(tx_hash)}</code>\n"
         f"ℹ️ سيتم إرسال إشعار نجاح بعد تأكيد الشبكة."

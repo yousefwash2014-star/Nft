@@ -20,7 +20,10 @@ assert "if CHECK_TWITTER:" in MAIN
 assert "VERIFY_ONCHAIN_PRICE and not FAST_DISCOVERY_MODE" in MAIN
 
 BUYER = (ROOT / "buyer.py").read_text(encoding="utf-8")
-assert "# Fast-first: ابدأ بطلب OpenSea" in BUYER
-assert BUYER.index("# Fast-first: ابدأ بطلب OpenSea") < BUYER.index("drop_info = get_drop_info")
+assert "# Fast-first بعد فحص السعر" in BUYER
+assert BUYER.index("drop_info = get_drop_info") < BUYER.index("# Fast-first بعد فحص السعر")
+assert "fast_safe_broadcast" in MAIN
+assert "🧭 المسار: <b>{attempt_mode_label(result)}</b>" in MAIN
+assert 'result["attempt_mode"] = "normal_fallback"' in BUYER
 
 print("regression checks passed")
