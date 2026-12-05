@@ -151,6 +151,8 @@ ENABLE_UNIVERSAL_MINTS = False
 TELEGRAM_NOTIFY_FAILURES = False
 TELEGRAM_NOTIFY_PENDING = False
 VERIFY_ONCHAIN_PRICE = True
+# وضع السرعة: يقلل قراءات RPC غير الضرورية، مع إبقاء فحص X إلزاميًا قبل البث.
+FAST_DISCOVERY_MODE = True
 SKIP_BALANCE_CHECK_RACE = False
 FIXED_GAS_LIMIT = 0
 FAST_SUBMIT_MODE = SKIP_BALANCE_CHECK_RACE and FIXED_GAS_LIMIT > 0
@@ -785,6 +787,11 @@ OPENSEA_RATE_PER_KEY = 3.0
 _opensea_limiter = OpenSeaRateLimiter(
     rate_per_second=max(1.0, OPENSEA_RATE_PER_KEY * max(1, len(OPENSEA_API_KEYS)))
 )
+# كاشات قصيرة جدًا: تمنع تكرار الطلبات مع إبقاء بيانات المينت حديثة.
+DROP_DETAIL_CACHE_TTL = 0.75
+TWITTER_CHECK_CACHE_TTL = 30.0
+_drop_detail_cache: dict[str, tuple[float, dict]] = {}
+_twitter_check_cache: dict[str, tuple[float, bool]] = {}
 log.info("⚡ OpenSea rate: %.1f req/s across %d key(s)",
          OPENSEA_RATE_PER_KEY * max(1, len(OPENSEA_API_KEYS)), len(OPENSEA_API_KEYS))
 
@@ -793,6 +800,9 @@ log.info("⚡ OpenSea rate: %.1f req/s across %d key(s)",
 # 🌐 OpenSea API
 # ===================================================================
 async def fetch_drop_detail_async(session, slug) -> tuple[Optional[bool], Optional[dict]]:
+    cached = _drop_detail_cache.get(slug)
+    if cached and time.monotonic() - cached[0] < DROP_DETAIL_CACHE_TTL:
+        return True, cached[1]
     url = f"{DROPS_API_BASE}/{slug}"
     for attempt in range(3):
         api_key = await get_next_opensea_key()
@@ -802,7 +812,10 @@ async def fetch_drop_detail_async(session, slug) -> tuple[Optional[bool], Option
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=4 if TURBO_MODE else 8)) as resp:
                 if resp.status == 200:
                     _opensea_limiter.on_success()
-                    return True, await resp.json()
+                    detail = await resp.json()
+                    if isinstance(detail, dict):
+                        _drop_detail_cache[slug] = (time.monotonic(), detail)
+                    return True, detail
                 if resp.status == 429:
                     try:
                         retry_after = max(1, int(resp.headers.get("Retry-After", "8")))
@@ -826,6 +839,17 @@ async def fetch_drop_detail_async(session, slug) -> tuple[Optional[bool], Option
                         slug, repr(e), type(e).__name__, attempt + 1)
             await asyncio.sleep(min(8, 0.5 * (2 ** attempt)))
     return None, None
+
+
+async def check_twitter_for_slug(session, slug: str, api_key: str) -> bool:
+    """تحقق X مع كاش قصير؛ النتيجة false تبقى مانعة للبث."""
+    cached = _twitter_check_cache.get(slug)
+    if cached and time.monotonic() - cached[0] < TWITTER_CHECK_CACHE_TTL:
+        return cached[1]
+    username = await get_twitter_username_from_opensea_async(session, slug, api_key)
+    valid = bool(username) and await is_valid_twitter_account_async(session, username)
+    _twitter_check_cache[slug] = (time.monotonic(), valid)
+    return valid
 
 
 def parse_iso(ts: str) -> Optional[datetime]:
@@ -1082,28 +1106,27 @@ async def execute_wallet_task(
     execution_t0 = time.perf_counter()
     retry_count = 0
     max_prebroadcast_retries = ELYSIUM_AUTO_RETRY_ATTEMPTS if chain_key == "elysium" else 1
-    async with semaphore:
-        while True:
-            result = await asyncio.to_thread(
-                execute_purchase_pipeline,
-                w3, pk, wallet_addr, contract_address, seadrop_address,
-                price_wei, max_per_wallet, remaining, eth_price_usd,
-                ENABLE_UNIVERSAL_MINTS, slug, opensea_key
-            )
-            # tx_pending يعني أن البث تم أو أن RPC يعرف المعاملة؛ ممنوع التكرار.
-            if (
-                retry_count >= max_prebroadcast_retries
-                or not _is_safe_prebroadcast_retry(result)
-                or result.get("reason") == "tx_pending"
-            ):
-                break
-            retry_count += 1
-            delay = ELYSIUM_AUTO_RETRY_BASE_DELAY * retry_count
-            log.warning(
-                "🔁 إعادة محاولة آمنة %d/%d لـ %s بعد خطأ RPC مؤقت؛ الانتظار %.2fs",
-                retry_count, max_prebroadcast_retries, slug, delay,
-            )
-            await asyncio.sleep(delay)
+    while True:
+        result = await asyncio.to_thread(
+            execute_purchase_pipeline,
+            w3, pk, wallet_addr, contract_address, seadrop_address,
+            price_wei, max_per_wallet, remaining, eth_price_usd,
+            ENABLE_UNIVERSAL_MINTS, slug, opensea_key
+        )
+        # tx_pending يعني أن البث تم أو أن RPC يعرف المعاملة؛ ممنوع التكرار.
+        if (
+            retry_count >= max_prebroadcast_retries
+            or not _is_safe_prebroadcast_retry(result)
+            or result.get("reason") == "tx_pending"
+        ):
+            break
+        retry_count += 1
+        delay = ELYSIUM_AUTO_RETRY_BASE_DELAY * retry_count
+        log.warning(
+            "🔁 إعادة محاولة آمنة %d/%d لـ %s بعد خطأ RPC مؤقت؛ الانتظار %.2fs",
+            retry_count, max_prebroadcast_retries, slug, delay,
+        )
+        await asyncio.sleep(delay)
     result["prebroadcast_retry_count"] = retry_count
     result["wallet"] = wallet_addr
     result["wallet_name"] = w_name
@@ -1237,7 +1260,15 @@ async def evaluate_and_execute_mint(session: aiohttp.ClientSession, slug: str, c
         return
 
     in_flight.add(drop_key(chain_key, slug))
+    twitter_prefetch_task = None
     try:
+        # ابدأ جلب حساب X بالتوازي مع تفاصيل المجموعة لتقليل زمن الانتظار
+        # مع الحفاظ على شرط التحقق قبل أي تنفيذ شراء.
+        if CHECK_TWITTER:
+            twitter_api_key = await get_next_opensea_key()
+            twitter_prefetch_task = asyncio.create_task(
+                check_twitter_for_slug(session, slug, twitter_api_key)
+            )
         found, detail = await fetch_drop_detail_async(session, slug)
         if not found or not detail:
             return
@@ -1325,7 +1356,7 @@ async def evaluate_and_execute_mint(session: aiohttp.ClientSession, slug: str, c
             return
         register_mint_contract(chain_key, slug, contract_address)
 
-        if VERIFY_ONCHAIN_PRICE and chain_key != "elysium":
+        if VERIFY_ONCHAIN_PRICE and not FAST_DISCOVERY_MODE and chain_key != "elysium":
             onchain_price = await asyncio.to_thread(
                 get_onchain_public_price_wei, w3, contract_address,
                 CHAINS_CONFIG[chain_key]["seadrop_address"]
@@ -1338,15 +1369,8 @@ async def evaluate_and_execute_mint(session: aiohttp.ClientSession, slug: str, c
             return
 
         if CHECK_TWITTER:
-            # المرحلة الأولى: جلب الحساب المرتبط من OpenSea Collections API.
-            twitter_api_key = await get_next_opensea_key()
-            tw_user = await get_twitter_username_from_opensea_async(
-                session, slug, twitter_api_key
-            )
-            # المرحلة الثانية: التحقق عبر X API إذا تم توفير Bearer Token.
-            twitter_valid = bool(tw_user) and await is_valid_twitter_account_async(
-                session, tw_user
-            )
+            # جلب الحساب بدأ بالتوازي مع تفاصيل المجموعة أعلاه.
+            twitter_valid = await twitter_prefetch_task if twitter_prefetch_task else False
             if not twitter_valid:
                 rejected_cooldown[drop_key(chain_key, slug)] = time.time()
                 log.info("⛔ رفض '%s': لا يوجد حساب X صالح أو موثق", slug)
@@ -1394,6 +1418,8 @@ async def evaluate_and_execute_mint(session: aiohttp.ClientSession, slug: str, c
     except Exception as e:
         log.error(f"خطأ تقييم '{slug}': {e}")
     finally:
+        if twitter_prefetch_task is not None and not twitter_prefetch_task.done():
+            twitter_prefetch_task.cancel()
         in_flight.discard(drop_key(chain_key, slug))
         # تسجيل محاولة فاشلة إذا لم تنجح أي محفظة
         if not successful_mints.get(drop_key(chain_key, slug)):
@@ -1690,7 +1716,7 @@ async def run():
     else:
         mode_str = "🕐 عادي"
     x_bearer_configured = bool(os.environ.get("TWITTER_BEARER_TOKEN", "").strip())
-    x_status = "مفعّل" if CHECK_TWITTER else "معطّل"
+    x_status = "مفعّل بعد البث السريع" if CHECK_TWITTER and FAST_DISCOVERY_MODE else ("مفعّل" if CHECK_TWITTER else "معطّل")
     x_api_status = "مفعّل" if x_bearer_configured else "غير مفعّل — فحص ارتباط OpenSea فقط"
     welcome_msg = (
         f"🚀 <b>تم تشغيل نظام المينت الموحد!</b>\n\n"

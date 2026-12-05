@@ -1493,7 +1493,25 @@ def execute_purchase_pipeline(
         result.setdefault("attempt_mode", "elysium_api_only")
         return result
 
-    # لم يتم بث معاملة: الآن فقط نتحقق من المرحلة والسعر on-chain.
+    # Fast-first: ابدأ بطلب OpenSea وبمحاكاة المعاملة قبل قراءات RPC الإضافية.
+    # القيمة غير الصفرية تُرفض داخل attempt_purchase_drop_api، والمحاكاة
+    # (eth_call + estimate_gas) تبقى إلزامية قبل أي broadcast.
+    if FAST_FIRST_ENABLED and slug and opensea_api_key:
+        fast_attempted = True
+        log.info("⚡ Fast-first: بناء ومحاكاة ثم إرسال OpenSea للمجموعة %s", slug)
+        fast_result = attempt_purchase_drop_api(
+            w3, private_key, wallet_address, slug, opensea_api_key,
+            decide_quantity(max_per_wallet, remaining_supply), eth_price_usd,
+            wait_for_receipt=False,
+        )
+        if fast_result.get("reason") == "tx_pending" or fast_result.get("tx_hash"):
+            fast_result["balance_usd"] = balance_usd
+            fast_result["attempt_mode"] = "fast_safe_broadcast"
+            return fast_result
+        fast_failure_reason = fast_result.get("reason", "unknown")
+        log.info("↩️ Fast-safe لم يبث للمجموعة %s (%s) — المسار العادي", slug, fast_failure_reason)
+
+    # لم يتم بث معاملة: نتحقق من المرحلة والسعر on-chain للمسار العادي.
     drop_info = get_drop_info(w3, nft_contract, seadrop_address)
     if not drop_info:
         return {"success": False, "reason": "price_verification_failed", "eth_price_usd": eth_price_usd, "attempt_mode": "normal_checked"}
@@ -1510,23 +1528,6 @@ def execute_purchase_pipeline(
             "attempt_mode": "normal_checked",
         }
     price_wei = 0
-
-    # Fast-first الآمن: لا يبدأ إلا بعد التحقق من المرحلة والسعر on-chain.
-    # attempt_purchase_drop_api ينفذ eth_call وestimate_gas قبل أي broadcast.
-    if FAST_FIRST_ENABLED and slug and opensea_api_key:
-        fast_attempted = True
-        log.info("⚡ Fast-safe: محاكاة ثم إرسال OpenSea للمجموعة %s", slug)
-        fast_result = attempt_purchase_drop_api(
-            w3, private_key, wallet_address, slug, opensea_api_key,
-            decide_quantity(max_per_wallet, remaining_supply), eth_price_usd,
-            wait_for_receipt=False,
-        )
-        if fast_result.get("reason") == "tx_pending" or fast_result.get("tx_hash"):
-            fast_result["balance_usd"] = balance_usd
-            fast_result["attempt_mode"] = "fast_safe_broadcast"
-            return fast_result
-        fast_failure_reason = fast_result.get("reason", "unknown")
-        log.info("↩️ Fast-safe لم يبث للمجموعة %s (%s) — المسار العادي", slug, fast_failure_reason)
 
     # بعد فشل Fast وقبل أي بث عادي، لا نتجاوز الفحوص حتى لو كان
     # SKIP_BALANCE_CHECK_RACE مفعلاً؛ ذلك الخيار خاص بالمسار التنافسي فقط.

@@ -15,5 +15,12 @@ assert "task = asyncio.create_task(_bounded_evaluation(session, slug, chain_key)
 assert "async with semaphore:" in MAIN
 assert "successful_mints.get(drop_key(chain_key, slug), set())" in MAIN
 assert "scan_delay = min(5.0" in MAIN
+assert "FAST_DISCOVERY_MODE = True" in MAIN
+assert "if CHECK_TWITTER:" in MAIN
+assert "VERIFY_ONCHAIN_PRICE and not FAST_DISCOVERY_MODE" in MAIN
+
+BUYER = (ROOT / "buyer.py").read_text(encoding="utf-8")
+assert "# Fast-first: ابدأ بطلب OpenSea" in BUYER
+assert BUYER.index("# Fast-first: ابدأ بطلب OpenSea") < BUYER.index("drop_info = get_drop_info")
 
 print("regression checks passed")
