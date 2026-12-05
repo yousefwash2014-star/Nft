@@ -173,12 +173,7 @@ HEARTBEAT_INTERVAL = 30
 RECV_TIMEOUT = 1.0
 FREE_PRICE_THRESHOLD_USD = 0.00015
 SCAN_INTERVAL = 0.20
-# Elysium تعتمد على Sequencer واحد ولا تقدم mempool pending موثوقًا.
-ELYSIUM_SCAN_INTERVAL = 0.10
-ELYSIUM_PENDING_MONITOR = False
 # إعادة المحاولة الآمنة: قبل البث فقط، ولا تعمل أبدًا على tx_pending.
-ELYSIUM_AUTO_RETRY_ATTEMPTS = 2
-ELYSIUM_AUTO_RETRY_BASE_DELAY = 0.35
 TRANSIENT_RETRY_MARKERS = (
     "timeout", "timed out", "429", "503", "502", "temporarily",
     "service unavailable", "connection reset", "connection aborted",
@@ -323,8 +318,6 @@ RPC_URLS_BY_CHAIN = {
     "robinhood": _csv_env("ROBINHOOD_RPC_URLS", "ROBINHOOD_RPC_URL"),
     "arc": _csv_env("ARC_RPC_URLS", "ARC_RPC_URL"),
     "ink": _csv_env("INK_RPC_URLS", "INK_RPC_URL"),
-    # Elysium is embedded in the application; no hosting variable required.
-    "elysium": ["https://rpc.elysiumchain.tech", "https://rpc.elysiumchain.us"],
 }
 
 def _wss_urls(chain_key: str, env_name: str, alchemy_key: str = "") -> list[str]:
@@ -341,10 +334,11 @@ WSS_URLS_BY_CHAIN = {
     "robinhood": _wss_urls("robinhood", "ROBINHOOD_WSS_URLS", ALCHEMY_KEY_ROBINHOOD),
     "arc": _csv_env("ARC_WSS_URLS"),
     "ink": _csv_env("INK_WSS_URLS"),
-    "elysium": ["wss://ws.elysiumchain.tech"],
 }
 
 for chain_key, rpc_urls in RPC_URLS_BY_CHAIN.items():
+    if chain_key not in CHAINS_CONFIG:
+        continue
     for rpc_url in rpc_urls:
         inject_free_rpcs(chain_key, rpc_url)
     if rpc_urls:
@@ -361,6 +355,7 @@ for _issue in _config_issues:
 
 W3_INSTANCES = {}
 ENABLED_CHAINS = []
+DISCONNECTED_CHAINS: dict[str, str] = {}
 
 for chain_key, cfg in CHAINS_CONFIG.items():
     rpc = cfg.get("rpc_url")
@@ -387,12 +382,13 @@ for chain_key, cfg in CHAINS_CONFIG.items():
         ENABLED_CHAINS.append(chain_key)
         log.info(f"✅ {cfg['chain_name_display']} - متصل بنجاح")
     else:
+        DISCONNECTED_CHAINS[chain_key] = "RPC غير متصل عند الإقلاع"
         log.warning(f"⚠️ {cfg['chain_name_display']} - غير متصل")
 
 STREAM_NAME_TO_CHAIN_KEY = {
     "ethereum": "ethereum", "eth": "ethereum",
     "robinhood": "robinhood",
-    "ink": "ink", "arc": "arc", "elysium": "elysium",
+    "ink": "ink", "arc": "arc",
 }
 
 # عقود اكتشفها OpenSea/REST؛ لا تتم مراقبة pending لعقود مجهولة عشوائياً.
@@ -1106,7 +1102,7 @@ async def execute_wallet_task(
     opensea_key = await get_next_opensea_key()
     execution_t0 = time.perf_counter()
     retry_count = 0
-    max_prebroadcast_retries = ELYSIUM_AUTO_RETRY_ATTEMPTS if chain_key == "elysium" else 1
+    max_prebroadcast_retries = 1
     while True:
         result = await asyncio.to_thread(
             execute_purchase_pipeline,
@@ -1122,7 +1118,7 @@ async def execute_wallet_task(
         ):
             break
         retry_count += 1
-        delay = ELYSIUM_AUTO_RETRY_BASE_DELAY * retry_count
+        delay = 0.35 * retry_count
         log.warning(
             "🔁 إعادة محاولة آمنة %d/%d لـ %s بعد خطأ RPC مؤقت؛ الانتظار %.2fs",
             retry_count, max_prebroadcast_retries, slug, delay,
@@ -1357,7 +1353,7 @@ async def evaluate_and_execute_mint(session: aiohttp.ClientSession, slug: str, c
             return
         register_mint_contract(chain_key, slug, contract_address)
 
-        if VERIFY_ONCHAIN_PRICE and not FAST_DISCOVERY_MODE and chain_key != "elysium":
+        if VERIFY_ONCHAIN_PRICE and not FAST_DISCOVERY_MODE:
             onchain_price = await asyncio.to_thread(
                 get_onchain_public_price_wei, w3, contract_address,
                 CHAINS_CONFIG[chain_key]["seadrop_address"]
@@ -1510,7 +1506,7 @@ async def listen_opensea():
 async def fast_active_scanner():
     async with http_session() as session:
         # لا نبدّل إلى صفحات عامة أثناء البحث: الأولوية دائماً للمينتات النشطة.
-        scan_delay = ELYSIUM_SCAN_INTERVAL if "elysium" in ENABLED_CHAINS else SCAN_INTERVAL
+        scan_delay = SCAN_INTERVAL
         while True:
             try:
                 url = f"{DROPS_API_BASE}?is_minting=true&limit=50"
@@ -1536,7 +1532,7 @@ async def fast_active_scanner():
                             # بعد 429 نخفف الماسح مؤقتاً، ثم نعود تدريجياً بعد النجاح.
                             scan_delay = min(5.0, max(scan_delay * 2.0, float(retry_after)))
                         else:
-                            base_delay = ELYSIUM_SCAN_INTERVAL if "elysium" in ENABLED_CHAINS else SCAN_INTERVAL
+                            base_delay = SCAN_INTERVAL
                             scan_delay = min(base_delay, max(0.10, scan_delay * 0.8))
                 except Exception as e:
                     log.warning(f"[الماسح] {e}")
@@ -1654,6 +1650,31 @@ async def reconcile_pending_transactions():
         await asyncio.sleep(5)
 
 
+async def reconnect_disconnected_chains():
+    """إعادة محاولة RPC للشبكات المتوقفة دون إعادة تشغيل البوت."""
+    while True:
+        for chain_key in list(DISCONNECTED_CHAINS):
+            cfg = CHAINS_CONFIG.get(chain_key, {})
+            try:
+                w3_obj = await asyncio.to_thread(
+                    get_web3_rotating, chain_key, cfg.get("rpc_url", "")
+                )
+                if not w3_obj or not w3_obj.is_connected():
+                    continue
+                if int(w3_obj.eth.chain_id) != int(cfg.get("chain_id")):
+                    DISCONNECTED_CHAINS[chain_key] = "Chain ID غير صحيح"
+                    continue
+                W3_INSTANCES[chain_key] = w3_obj
+                if chain_key not in ENABLED_CHAINS:
+                    ENABLED_CHAINS.append(chain_key)
+                DISCONNECTED_CHAINS.pop(chain_key, None)
+                log.info("✅ تمت استعادة اتصال %s دون إعادة تشغيل البوت", chain_key)
+            except Exception as exc:
+                DISCONNECTED_CHAINS[chain_key] = str(exc)[:120]
+                log.debug("[%s] إعادة الاتصال مؤجلة: %s", chain_key, exc)
+        await asyncio.sleep(30)
+
+
 # ===================================================================
 # 🚀 التشغيل
 # ===================================================================
@@ -1710,10 +1731,15 @@ async def run():
         WALLETS_DATA[:] = valid_wallets
 
     chains_str = ", ".join([CHAINS_CONFIG[c]["chain_name_display"] for c in ENABLED_CHAINS]) or "لا شيء"
+    offline_str = ", ".join(
+        CHAINS_CONFIG[c]["chain_name_display"] for c in DISCONNECTED_CHAINS
+    ) or "لا يوجد"
     if RACE_MODE and RACE_CASCADE_ENABLED:
         mode_str = "🏁 تنافسي (Race + Cascade)"
     elif RACE_MODE:
         mode_str = "🏁 تنافسي (Race)"
+    elif FAST_DISCOVERY_MODE:
+        mode_str = "⚡ سريع (فحص X + فحص السعر)"
     else:
         mode_str = "🕐 عادي"
     x_bearer_configured = bool(os.environ.get("TWITTER_BEARER_TOKEN", "").strip())
@@ -1722,12 +1748,13 @@ async def run():
     welcome_msg = (
         f"🚀 <b>تم تشغيل نظام المينت الموحد!</b>\n\n"
         f"⚙️ الوضع: <b>{mode_str}</b>\n"
-        f"📡 الشبكات: {esc(chains_str)}\n"
+        f"📡 الشبكات المتصلة: {esc(chains_str)}\n"
+        f"⏳ الشبكات غير المتصلة: {esc(offline_str)}\n"
         f"👛 المحافظ: {len(WALLETS_DATA)}\n"
         f"🔑 مفاتيح OpenSea: {len(OPENSEA_API_KEYS)}\n"
         f"𝕏 فحص X: <b>{x_status}</b>\n"
         f"𝕏 فحص X API المتقدم: <b>{x_api_status}</b>\n"
-        f"🔁 إعادة Elysium قبل البث: <b>{ELYSIUM_AUTO_RETRY_ATTEMPTS} محاولات</b>\n"
+        f"🔁 إعادة الاتصال التلقائي: <b>مفعّلة كل 30 ثانية</b>\n"
         f"📨 إشعارات Telegram: <b>البدء والشراء الناجح فقط</b>"
     )
     broadcast_message(welcome_msg, source="startup")
@@ -1739,9 +1766,6 @@ async def run():
     monitor_tasks = []
     if PENDING_TX_MONITOR:
         for chain_key in ENABLED_CHAINS:
-            if chain_key == "elysium" and not ELYSIUM_PENDING_MONITOR:
-                log.info("🔕 Elysium pending monitor disabled: الشبكة لا تقدم mempool pending موثوقًا")
-                continue
             monitor = PendingTxMonitor(
                 chain_key,
                 WSS_URLS_BY_CHAIN.get(chain_key, []),
@@ -1760,6 +1784,7 @@ async def run():
             telegram_sender(),
             eth_price_updater(),
             reconcile_pending_transactions(),
+            reconnect_disconnected_chains(),
             *monitor_tasks,
         )
     finally:

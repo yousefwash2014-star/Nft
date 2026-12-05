@@ -25,5 +25,9 @@ assert BUYER.index("drop_info = get_drop_info") < BUYER.index("# Fast-first بع
 assert "fast_safe_broadcast" in MAIN
 assert "🧭 المسار: <b>{attempt_mode_label(result)}</b>" in MAIN
 assert 'result["attempt_mode"] = "normal_fallback"' in BUYER
+assert "DISCONNECTED_CHAINS" in MAIN
+assert "reconnect_disconnected_chains" in MAIN
+assert "الشبكات المتصلة" in MAIN
+assert "FAST_DISCOVERY_MODE" in MAIN and "سريع (فحص X + فحص السعر)" in MAIN
 
 print("regression checks passed")

@@ -50,10 +50,8 @@ def test_embedded_safe_defaults():
     assert "PENDING_TX_MONITOR = True" in MAIN
     assert "RETRYABLE_REASONS = set()" in BUYER
     assert "_simulate_transaction_before_broadcast" in BUYER
-    assert "ELYSIUM_SCAN_INTERVAL = 0.10" in MAIN
-    assert "ELYSIUM_PENDING_MONITOR = False" in MAIN
-    assert "Elysium pending monitor disabled" in MAIN
-    assert "ELYSIUM_AUTO_RETRY_ATTEMPTS = 2" in MAIN
+    assert "elysium" not in MAIN.lower()
+    assert "1339" not in BUYER
     assert "_is_safe_prebroadcast_retry" in MAIN
     assert "prebroadcast_retry_count" in MAIN
 

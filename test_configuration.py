@@ -36,5 +36,5 @@ assert stage_rejection_reason({"name": "Public Stage", "eligibility": {"status":
 def test_chain_gas_caps():
     source = open("buyer.py", encoding="utf-8").read()
     assert '"ethereum": 0.50' in source
-    assert '"elysium":   0.10' in source
+    assert '"elysium"' not in source.lower()
     assert 'RACE_MAX_GAS_FEE_USD_FALLBACK = 0.10' in source
